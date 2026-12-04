@@ -146,7 +146,8 @@ Details within B:
 
 - A single command's arguments can add up to 1M × 16 MB, with no total
   limit. Redis has the same kind of gap, controlled by
-  `client-query-buffer-limit`.
+  `client-query-buffer-limit`. *Resolved later: a command's arguments are
+  now capped at 64 MB in total (see "Fixes from the code review").*
 - If `accept4` fails with `EMFILE` (too many open files), the loop logs it
   and returns. Because epoll is level-triggered, it will retry immediately,
   so the loop spins until a file descriptor frees up.
@@ -984,6 +985,52 @@ caught.
 - **The first timeline chart was misleading.** It plotted all writes to the
   victim's slots against a single probe. It now plots probe against probe,
   which write at the same pace.
+
+### Fixes from the code review
+
+A review of the whole codebase before the EC2 runs found these; all fixed:
+
+- **A re-planned rebalance could lose acknowledged writes.** If a rebalance
+  was interrupted and the plan then changed (a group added or removed), a
+  half-moved slot could be sent to a different group. The keys already
+  copied to the first target had been deleted from the source, so the new
+  target never got them. The coordinator now records each slot's target from
+  the first migration step until the commit, and lands every interrupted
+  migration at that target before planning anything new. Like the rest of
+  the coordinator's state this is in memory only.
+- **Replication messages had no size limit.** A batch held up to 256 ops of
+  any size, and a full sync sent whole slots as single ops, so large values
+  or a dataset over a few GB exceeded gRPC's 64 MB message limit and
+  replication never recovered. Batches are now capped at 16 MB, and a slot
+  snapshot is split into a first chunk of at most 4 MB plus puts for the
+  rest.
+- **Writes racing a replication shutdown could hang.** A write that passed
+  the "accepting" check just before the replicator gave up was appended to a
+  log nobody streamed any more, and its reply was held until the next
+  re-sync. A stopped log is now closed: anything appended to it fails at once.
+- **A failed primary with no synced backup lost its heartbeat monitor.** It
+  stays in the map (nothing can replace it), but nothing watched it any
+  more, so a recovery and a later crash went unnoticed. It is now still
+  monitored, and declared dead once per outage.
+- **Map pushes ran on the heartbeat threads.** A push with retries could stop
+  a node being watched for 10 s or more, which would delay its failover. Only
+  a single short push remains there; re-sync pushes go through the reconciler.
+- **`teardown.sh` ignored the variables given to `up.sh`.** With a
+  non-default region, destroy looked in the wrong one. `up.sh` now saves its
+  `-var` arguments and `teardown.sh` reuses them.
+- Smaller ones:
+  - a second server process could silently share a port through
+    `SO_REUSEPORT`; a fixed port is now checked first;
+  - replicated ops are validated before they're applied (an out-of-range
+    slot would have indexed past the slot table);
+  - a command's arguments are capped at 64 MB in total;
+  - the verifier now:
+    - reports keys it couldn't read back as "unreadable" instead of lost or
+      present;
+    - no longer aborts on a redirect loop during read-back;
+    - no longer hangs when the victim serves every slot;
+  - the failure test now stops when a group doesn't recover within 60 s,
+    and reports verifier failures accurately.
 
 ### Open issue to check on EC2
 

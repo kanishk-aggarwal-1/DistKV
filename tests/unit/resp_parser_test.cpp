@@ -140,5 +140,22 @@ TEST(RespParser, RejectsOverlongHeaderWithoutWaitingForever) {
   EXPECT_EQ(parseOnce(input, cmd, parser), Parser::Status::kError);
 }
 
+TEST(RespParser, RejectsCommandsLargerThanTheTotalLimit) {
+  // Each argument is within kMaxBulkLen, but together they exceed
+  // kMaxCommandBytes. The error comes at the header of the argument that
+  // would cross the limit, before its bytes are buffered.
+  const auto per_arg = static_cast<size_t>(kMaxBulkLen);
+  const size_t fitting = static_cast<size_t>(kMaxCommandBytes) / per_arg;
+  std::string input = "*" + std::to_string(fitting + 1) + "\r\n";
+  const std::string body(per_arg, 'x');
+  for (size_t i = 0; i < fitting; ++i) {
+    input += "$" + std::to_string(per_arg) + "\r\n" + body + "\r\n";
+  }
+  input += "$" + std::to_string(per_arg) + "\r\n";
+  Parser parser;
+  Command cmd;
+  EXPECT_EQ(parseOnce(input, cmd, parser), Parser::Status::kError);
+}
+
 }  // namespace
 }  // namespace kv::resp

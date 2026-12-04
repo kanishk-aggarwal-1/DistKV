@@ -13,6 +13,9 @@ namespace kv::resp {
 inline constexpr int64_t kMaxArrayLen = 1024 * 1024;
 inline constexpr int64_t kMaxBulkLen = 16 * 1024 * 1024;
 inline constexpr size_t kMaxHeaderLen = 64 * 1024;
+// Total size of one command's arguments (Redis's default
+// client-query-buffer-limit is 1 GB; our commands need far less).
+inline constexpr int64_t kMaxCommandBytes = 64 * 1024 * 1024;
 
 // A client request: the command name followed by its arguments.
 using Command = std::vector<std::string>;
@@ -53,6 +56,7 @@ class Parser {
 
   int64_t args_remaining_ = -1;  // -1: waiting for the next array header
   int64_t bulk_len_ = -1;        // -1: waiting for the next bulk header
+  int64_t command_bytes_ = 0;    // argument bytes of the command so far
   Command args_;                 // arguments of the command being parsed
   std::string error_;
 };

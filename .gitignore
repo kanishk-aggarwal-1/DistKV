@@ -30,3 +30,6 @@ Thumbs.db
 !*.tfvars.example
 .terraform.lock.hcl.bak
 crash.log
+
+# Python bytecode (bench/summarize.py imports bench/plot.py)
+__pycache__/

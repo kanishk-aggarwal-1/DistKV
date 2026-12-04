@@ -101,7 +101,8 @@ def summarize_failover(results: Path):
         lines.append(
             f"| {d['round']} | {d['victim']} | {fo} | {d['longest_victim_gap_ms']} "
             f"| {d.get('longest_bystander_gap_ms', '—')} | {rate} | {d['acked']:,} | {d['refused']:,} "
-            f"| {d['ambiguous']} ({d['ambiguous_present']}) | **{d['lost']}** |")
+            f"| {d['ambiguous']} ({d['ambiguous_present']}) | **{d['lost']}**"
+            + (f" (+{d['unreadable']} unreadable)" if d.get("unreadable") else "") + " |")
     times = [d["failover_ms"] for d in rounds if d["failover_ms"] is not None]
     if times:
         med, lo, hi = spread(times)
@@ -110,6 +111,9 @@ def summarize_failover(results: Path):
                      f"median {med:.0f} ms, min {lo} ms, max {hi} ms. "
                      f"Acknowledged writes lost across all rounds: **{sum(d['lost'] for d in rounds)}** "
                      f"of {sum(d['acked'] for d in rounds):,}.")
+        unreadable = sum(d.get("unreadable", 0) for d in rounds)
+        if unreadable:
+            lines.append(f"**{unreadable} key(s) could not be read back, so they were not verified.**")
     return rounds, lines
 
 

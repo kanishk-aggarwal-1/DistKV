@@ -76,6 +76,11 @@ class Coordinator {
   grpc::Status rebalanceLocked(distkv::v1::MembershipChange* result);
   grpc::Status migrateStep(uint32_t from_group, uint32_t to_group,
                            const std::vector<uint32_t>& slots, distkv::v1::MembershipChange* result);
+  // Completes every migration that was started but not committed, to the
+  // target it was started towards. Must run before any new plan: keys
+  // already copied to that target have been deleted from the source, so
+  // sending the slot anywhere else would lose them.
+  grpc::Status finishInFlightLocked(distkv::v1::MembershipChange* result);
   // Full sync of a group's backup, then marks it ready.
   grpc::Status syncBackup(const std::string& group_id);
   void reconcileLocked();
@@ -84,7 +89,9 @@ class Coordinator {
   void startMonitor(const cluster::NodeInfo& node);
   void stopMonitor(const std::string& node_id);
   void monitorLoop(cluster::NodeInfo node, Monitor* self);
-  void onNodeFailed(const std::string& node_id);
+  // Returns true if the node left the map (its monitor can stop), false if
+  // it was kept because nothing could replace it.
+  bool onNodeFailed(const std::string& node_id);
   void onReplicationBroken(const std::string& primary_id);
 
   // Pushes the current map to `first` (in order, all must succeed), then
@@ -104,6 +111,9 @@ class Coordinator {
   int next_group_number_ = 1;       // guarded by change_mutex_
   // Set when a rebalance did not finish; the reconciler retries it.
   std::atomic<bool> needs_rebalance_{false};
+  // Slots whose migration started but was not committed -> id of the target
+  // group. Guarded by change_mutex_. In memory only, like the map.
+  std::map<uint32_t, std::string> in_flight_;
 
   // Failovers are applied one at a time.
   std::mutex failover_mutex_;

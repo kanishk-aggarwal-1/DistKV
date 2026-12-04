@@ -189,8 +189,10 @@ class ClusterClient {
       try {
         if (asking) {
           conn->sendRaw(encodeCommand({"ASKING"}) + encodeCommand(args));
-          Reply ok = conn->readReply();
-          if (ok.isError()) throw std::runtime_error("ASKING failed: " + ok.str);
+          // The command runs whatever ASKING answered, so its own reply is
+          // the outcome (a refused ASKING typically shows up as a MOVED,
+          // handled below). Both replies are read to keep the stream in step.
+          conn->readReply();
           reply = conn->readReply();
         } else {
           reply = conn->command(args);

@@ -5,27 +5,57 @@
 namespace kv::replication {
 
 uint64_t ReplicationLog::append(Op op) {
-  std::lock_guard lock(mutex_);
-  op.seq = next_seq_++;
-  const uint64_t seq = op.seq;
-  pending_.push_back({std::make_shared<const Op>(std::move(op)), std::chrono::steady_clock::now()});
-  changed_.notify_all();
+  uint64_t seq = 0;
+  bool failed = false;
+  {
+    std::lock_guard lock(mutex_);
+    op.seq = next_seq_++;
+    seq = op.seq;
+    if (closed_) {
+      // Nobody will ever send this op: fail it now.
+      progress_.failed_through_.store(seq, std::memory_order_release);
+      failed = true;
+    } else {
+      pending_.push_back(
+          {std::make_shared<const Op>(std::move(op)), std::chrono::steady_clock::now()});
+    }
+    changed_.notify_all();
+  }
+  if (failed) progress_.notify();
   return seq;
 }
 
 std::vector<std::shared_ptr<const Op>> ReplicationLog::waitForOps(uint64_t after, size_t max,
-                                                                  std::chrono::milliseconds timeout) {
+                                                                  std::chrono::milliseconds timeout,
+                                                                  size_t max_bytes) {
   std::unique_lock lock(mutex_);
   auto has_new = [&] { return !pending_.empty() && pending_.back().op->seq > after; };
   changed_.wait_for(lock, timeout, has_new);
 
   std::vector<std::shared_ptr<const Op>> ops;
+  size_t bytes = 0;
   for (const Entry& entry : pending_) {
     if (entry.op->seq <= after) continue;
     if (ops.size() >= max) break;
+    const size_t size = entry.op->approxBytes();
+    if (!ops.empty() && bytes + size > max_bytes) break;
+    bytes += size;
     ops.push_back(entry.op);
   }
   return ops;
+}
+
+void ReplicationLog::close() {
+  {
+    std::lock_guard lock(mutex_);
+    closed_ = true;
+  }
+  failPending();
+}
+
+void ReplicationLog::open() {
+  std::lock_guard lock(mutex_);
+  closed_ = false;
 }
 
 void ReplicationLog::acknowledge(uint64_t seq) {

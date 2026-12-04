@@ -13,6 +13,10 @@ namespace kv::replication {
 
 namespace {
 constexpr size_t kMaxOpsPerBatch = 256;
+// Well under gRPC's message limit (cluster::kMaxMessageBytes, 64 MB). A
+// single op is at most a 16 MB key plus a 16 MB value (the RESP parser's
+// limits) or one snapshot chunk, so it always fits on its own.
+constexpr size_t kMaxBatchBytes = 16 * 1024 * 1024;
 constexpr auto kPollInterval = std::chrono::milliseconds(20);
 constexpr auto kReconnectDelay = std::chrono::milliseconds(50);
 
@@ -31,6 +35,7 @@ Replicator::~Replicator() { stop(); }
 
 void Replicator::start(const std::string& group_id, const cluster::NodeInfo& backup) {
   stop();
+  log_.open();
   std::lock_guard lock(mutex_);
   running_ = true;
   backup_id_ = backup.id;
@@ -48,7 +53,7 @@ void Replicator::stop() {
     thread = std::move(thread_);
   }
   if (thread.joinable()) thread.join();
-  log_.failPending();
+  log_.close();
 }
 
 bool Replicator::running() const {
@@ -70,7 +75,10 @@ void Replicator::giveUp(const char* reason) {
   std::fprintf(stderr, "replication to %s broken: %s\n", backupId().c_str(), reason);
   broken_ = true;
   log_.setAccepting(false);
-  log_.failPending();
+  // Close rather than just fail what is pending: a write that passed the
+  // accepting check just before this may still be appended, and this
+  // stream's thread is about to exit, so nothing would ever send it.
+  log_.close();
 }
 
 void Replicator::run(std::string group_id, cluster::NodeInfo backup, uint64_t log_id) {
@@ -114,7 +122,7 @@ void Replicator::runStream(const std::string& group_id, const cluster::NodeInfo&
       leaving = true;
       break;
     }
-    auto ops = log_.waitForOps(sent, kMaxOpsPerBatch, kPollInterval);
+    auto ops = log_.waitForOps(sent, kMaxOpsPerBatch, kPollInterval, kMaxBatchBytes);
     if (ops.empty()) continue;
     distkv::v1::ReplicationBatch batch;
     batch.set_group_id(group_id);

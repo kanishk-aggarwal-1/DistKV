@@ -265,11 +265,27 @@ Store::ImportResult Store::importBatch(uint16_t slot, uint64_t migration_id, uin
 uint64_t Store::logSlotSnapshot(uint16_t slot) {
   std::unique_lock lock(lockFor(slot));
   if (log_ == nullptr) return 0;
-  Op op;
-  op.type = Op::Type::kSlotSnapshot;
-  op.slot = slot;
-  for (const auto& [key, entry] : slots_[slot].keys) op.entries.push_back({key, entry.value});
-  return log_->append(std::move(op));
+  // The snapshot op replaces the slot's contents with its first chunk of
+  // keys; any further keys follow as puts, so no single op (and hence no
+  // replication message) grows with the slot's size. All are appended under
+  // the slot lock, so they stay contiguous and ordered before later writes.
+  constexpr size_t kChunkBytes = 4 * 1024 * 1024;
+  Op snapshot;
+  snapshot.type = Op::Type::kSlotSnapshot;
+  snapshot.slot = slot;
+  size_t bytes = 0;
+  std::vector<std::pair<const std::string*, const std::string*>> rest;
+  for (const auto& [key, entry] : slots_[slot].keys) {
+    if (rest.empty() && (snapshot.entries.empty() || bytes + key.size() + entry.value.size() <= kChunkBytes)) {
+      bytes += key.size() + entry.value.size();
+      snapshot.entries.push_back({key, entry.value});
+    } else {
+      rest.emplace_back(&key, &entry.value);
+    }
+  }
+  uint64_t seq = log_->append(std::move(snapshot));
+  for (const auto& [key, value] : rest) seq = logPut(*key, *value);
+  return seq;
 }
 
 void Store::applyReplicated(const Op& op) {

@@ -22,8 +22,9 @@
 // --kill-after seconds in. The kill time and every
 // write time come from this process's clock.
 //
-// Afterwards every acknowledged key is read back. Exit status 1 if any is
-// missing or has the wrong value.
+// Afterwards every acknowledged key is read back. Exit status: 0 all
+// verified, 1 an acknowledged write is missing or has the wrong value,
+// 2 usage error, 3 some keys could not be read back (nothing proven lost).
 
 #include <algorithm>
 #include <array>
@@ -175,7 +176,8 @@ void writeLoop(const Options& o, const std::string& name, const std::set<uint16_
   while (!stop.load()) {
     std::string key;
     if (slots != nullptr) {
-      // Find the next key that hashes into a wanted slot.
+      // Find the next key that hashes into a wanted slot. main() only starts
+      // a probe whose set of wanted slots is non-empty, so this terminates.
       do {
         key = o.prefix + ":" + name + ":" + std::to_string(candidate++);
       } while ((slots->count(kv::cluster::keySlot(key)) > 0) == exclude);
@@ -247,9 +249,16 @@ int main(int argc, char** argv) {
     threads.emplace_back([&] {
       writeLoop(o, "probe", &victim_slots, false, victim_slots, start, stop, logs[o.writers]);
     });
-    threads.emplace_back([&] {
-      writeLoop(o, "bystander", &victim_slots, true, victim_slots, start, stop, logs[o.writers + 1]);
-    });
+    // The bystander probe needs slots the victim does not serve; with a
+    // single group there are none, and the probe is skipped.
+    if (victim_slots.size() < kv::cluster::kNumSlots) {
+      threads.emplace_back([&] {
+        writeLoop(o, "bystander", &victim_slots, true, victim_slots, start, stop,
+                  logs[o.writers + 1]);
+      });
+    } else {
+      std::printf("victim serves every slot: no bystander probe\n");
+    }
   }
 
   std::optional<int64_t> kill_issued_ms, kill_returned_ms;
@@ -315,7 +324,9 @@ int main(int argc, char** argv) {
   // ---- Verify: every acknowledged key must read back its value.
   std::printf("verifying %zu acknowledged and %zu ambiguous writes...\n", acked.size(),
               ambiguous.size());
-  std::atomic<uint64_t> lost{0}, ambiguous_present{0};
+  // A key that cannot be read at all is "unreadable", not lost: it proves
+  // nothing either way, so it is reported on its own (and fails the run).
+  std::atomic<uint64_t> lost{0}, unreadable{0}, ambiguous_present{0};
   std::mutex samples_mutex;
   std::vector<std::string> lost_samples;
   const int readers = 8;
@@ -323,24 +334,43 @@ int main(int argc, char** argv) {
   for (int r = 0; r < readers; ++r) {
     verifiers.emplace_back([&, r] {
       ClusterClient client(o.seeds);
-      auto get = [&](const std::string& key) -> std::optional<std::string> {
+      struct Read {
+        bool ok = false;
+        std::optional<std::string> value;  // nullopt: the key does not exist
+      };
+      auto get = [&](const std::string& key) -> Read {
         for (int attempt = 0; attempt < 5; ++attempt) {
-          Reply reply = client.execute({"GET", key});
-          if (reply.type == '$') return reply.is_null ? std::nullopt : std::optional(reply.str);
+          try {
+            Reply reply = client.execute({"GET", key});
+            if (reply.type == '$') {
+              return {true, reply.is_null ? std::nullopt : std::optional(reply.str)};
+            }
+          } catch (const std::exception&) {
+            // Redirect loop (e.g. the slot is still being reconfigured): retry.
+          }
           std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        return std::string("<read failed>");
+        return {};
       };
       for (size_t i = r; i < acked.size(); i += readers) {
-        std::optional<std::string> got = get(acked[i].first);
-        if (got != acked[i].second) {
+        Read got = get(acked[i].first);
+        if (!got.ok) {
+          ++unreadable;
+        } else if (got.value != acked[i].second) {
           ++lost;
           std::lock_guard lock(samples_mutex);
-          if (lost_samples.size() < 10) lost_samples.push_back(acked[i].first + " -> " + got.value_or("(nil)"));
+          if (lost_samples.size() < 10) {
+            lost_samples.push_back(acked[i].first + " -> " + got.value.value_or("(nil)"));
+          }
         }
       }
       for (size_t i = r; i < ambiguous.size(); i += readers) {
-        if (get(ambiguous[i].first).has_value()) ++ambiguous_present;
+        Read got = get(ambiguous[i].first);
+        if (!got.ok) {
+          ++unreadable;
+        } else if (got.value.has_value()) {
+          ++ambiguous_present;
+        }
       }
     });
   }
@@ -368,6 +398,10 @@ int main(int argc, char** argv) {
   }
   std::printf("%-28s %llu\n", "LOST acknowledged writes", static_cast<unsigned long long>(lost.load()));
   for (const std::string& s : lost_samples) std::printf("    %s\n", s.c_str());
+  if (unreadable.load() > 0) {
+    std::printf("%-28s %llu (could not be read back: not verified)\n", "unreadable keys",
+                static_cast<unsigned long long>(unreadable.load()));
+  }
 
   if (!o.json_path.empty()) {
     std::ofstream json(o.json_path);
@@ -390,6 +424,7 @@ int main(int argc, char** argv) {
          << "  \"ambiguous\": " << counts[Outcome::kAmbiguous] << ",\n"
          << "  \"ambiguous_present\": " << ambiguous_present.load() << ",\n"
          << "  \"errors\": " << counts[Outcome::kError] << ",\n"
+         << "  \"unreadable\": " << unreadable.load() << ",\n"
          << "  \"lost\": " << lost.load() << "\n"
          << "}\n";
   }
@@ -414,5 +449,6 @@ int main(int argc, char** argv) {
       csv << '\n';
     }
   }
-  return lost.load() == 0 ? 0 : 1;
+  if (lost.load() > 0) return 1;
+  return unreadable.load() > 0 ? 3 : 0;
 }

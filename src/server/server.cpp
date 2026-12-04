@@ -70,6 +70,9 @@ void Server::start() {
   // reported to the caller. With port 0 the first socket picks a free port
   // and the rest join it.
   port_ = config_.port;
+  // Our sockets share the port via SO_REUSEPORT, which would also let a
+  // second server process join it silently: refuse if it is taken.
+  if (port_ != 0) net::ensurePortFree(port_);
   const net::ReplyGate* gate = cluster_state_ ? &gate_ : nullptr;
   for (unsigned i = 0; i < config_.threads; ++i) {
     int fd = net::createListenSocket(port_);

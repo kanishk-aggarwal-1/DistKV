@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -33,6 +34,13 @@ struct Op {
   std::vector<KeyValue> entries;  // snapshot
   std::string peer_addr;          // migrating: client address of the target
   uint64_t migration_id = 0;      // importing
+
+  // Approximate encoded size, used to keep replication messages bounded.
+  size_t approxBytes() const {
+    size_t bytes = 32 + key.size() + value.size() + peer_addr.size();
+    for (const KeyValue& kv : entries) bytes += 8 + kv.key.size() + kv.value.size();
+    return bytes;
+  }
 };
 
 // Replication progress, shared with the event loops so they can release
@@ -85,9 +93,11 @@ class ReplicationLog {
   uint64_t append(Op op);
 
   // Sender side: waits up to `timeout` for ops with seq > `after` and returns
-  // at most `max` of them, oldest first.
+  // at most `max` of them, oldest first, totalling at most about `max_bytes`
+  // (but always at least one op if any is available).
   std::vector<std::shared_ptr<const Op>> waitForOps(uint64_t after, size_t max,
-                                                    std::chrono::milliseconds timeout);
+                                                    std::chrono::milliseconds timeout,
+                                                    size_t max_bytes = SIZE_MAX);
 
   // The backup has applied everything up to `seq`.
   void acknowledge(uint64_t seq);
@@ -95,6 +105,13 @@ class ReplicationLog {
   // Fails every op not yet acknowledged and empties the log (the backup is
   // gone, replaced or unresponsive). Clients waiting on those ops get errors.
   void failPending();
+
+  // Closed: nothing streams this log any more (replication stopped or gave
+  // up). Pending ops fail, and so does any op appended later, at once: a
+  // write that raced the shutdown must not wait for an ack that cannot come.
+  // open() is called when a new stream starts.
+  void close();
+  void open();
 
   // Blocks until `seq` is acknowledged (true) or failed / timed out (false).
   bool waitForAck(uint64_t seq, std::chrono::milliseconds timeout);
@@ -117,6 +134,7 @@ class ReplicationLog {
   std::condition_variable changed_;
   std::deque<Entry> pending_;  // unacknowledged ops, increasing seq
   uint64_t next_seq_ = 1;
+  bool closed_ = false;
 };
 
 }  // namespace kv::replication

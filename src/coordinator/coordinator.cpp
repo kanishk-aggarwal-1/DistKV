@@ -177,6 +177,9 @@ grpc::Status Coordinator::removeGroup(const std::string& id, distkv::v1::Members
                           "group " + g.id + " has no synced backup; migrations need replication");
     }
   }
+  // An interrupted migration (possibly *to* this group) must land first.
+  if (grpc::Status status = finishInFlightLocked(result); !status.ok()) return status;
+  current = map();
   const uint32_t removed_index = *current.groupIndex(id);
   std::map<uint32_t, std::vector<uint32_t>> moves;  // to-group -> slots
   for (uint16_t slot = 0; slot < kNumSlots; ++slot) {
@@ -271,6 +274,13 @@ grpc::Status Coordinator::rebalanceLocked(distkv::v1::MembershipChange* result) 
     members.push_back(g.id);
   }
   if (members.empty()) return grpc::Status::OK;
+  // Land interrupted migrations where they were going before planning anew.
+  if (grpc::Status status = finishInFlightLocked(result); !status.ok()) {
+    needs_rebalance_ = true;
+    return grpc::Status(status.error_code(),
+                        status.error_message() + " (the rebalance will be retried)");
+  }
+  current = map();
   cluster::HashRing ring(members, config_.vnodes_per_node);
 
   // Group the slots whose owner changes by (from, to).
@@ -297,6 +307,34 @@ grpc::Status Coordinator::rebalanceLocked(distkv::v1::MembershipChange* result) 
   return grpc::Status::OK;
 }
 
+grpc::Status Coordinator::finishInFlightLocked(distkv::v1::MembershipChange* result) {
+  ClusterMap current = map();
+  std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> moves;
+  for (auto it = in_flight_.begin(); it != in_flight_.end();) {
+    const std::optional<uint32_t> to = current.groupIndex(it->second);
+    const uint32_t from = current.slot_owner[it->first];
+    if (!to || *to == from) {
+      // Target gone (cannot happen: removeGroup finishes in-flight moves
+      // first) or the move was committed after all.
+      it = in_flight_.erase(it);
+      continue;
+    }
+    moves[{from, *to}].push_back(it->first);
+    ++it;
+  }
+  for (const auto& [endpoints, slots] : moves) {
+    std::fprintf(stderr, "[%lld] resuming migration of %zu slot(s) to group %s\n", nowMs(),
+                 slots.size(), current.groups[endpoints.second].id.c_str());
+    for (size_t begin = 0; begin < slots.size(); begin += config_.slots_per_step) {
+      size_t end = std::min(slots.size(), begin + config_.slots_per_step);
+      grpc::Status status = migrateStep(endpoints.first, endpoints.second,
+                                        {slots.begin() + begin, slots.begin() + end}, result);
+      if (!status.ok()) return status;
+    }
+  }
+  return grpc::Status::OK;
+}
+
 grpc::Status Coordinator::migrateStep(uint32_t from_group, uint32_t to_group,
                                       const std::vector<uint32_t>& slots,
                                       distkv::v1::MembershipChange* result) {
@@ -310,6 +348,10 @@ grpc::Status Coordinator::migrateStep(uint32_t from_group, uint32_t to_group,
   }
   const NodeInfo from = *from_ptr;
   const NodeInfo to = *to_ptr;
+
+  // From the first step on, keys may leave the source for this target, so
+  // until the commit these slots may only ever move to this target.
+  for (uint32_t slot : slots) in_flight_[slot] = current.groups[to_group].id;
 
   distkv::v1::SlotMigration request;
   request.mutable_slots()->Add(slots.begin(), slots.end());
@@ -357,6 +399,7 @@ grpc::Status Coordinator::migrateStep(uint32_t from_group, uint32_t to_group,
     for (uint32_t slot : slots) map_.slot_owner[slot] = to_group;
     ++map_.epoch;
   }
+  for (uint32_t slot : slots) in_flight_.erase(slot);
   status = pushMap({to.id, from.id});
   if (!status.ok()) return status;
 
@@ -429,6 +472,9 @@ void Coordinator::stopMonitor(const std::string& node_id) {
 
 void Coordinator::monitorLoop(NodeInfo node, Monitor* self) {
   auto last_ok = Clock::now();
+  // A failed node that had to stay in the map (a primary with no synced
+  // backup) is still watched, but declared dead only once per outage.
+  bool declared_dead = false;
   while (!self->stop) {
     const auto started = Clock::now();
     distkv::v1::PingReply reply;
@@ -436,8 +482,15 @@ void Coordinator::monitorLoop(NodeInfo node, Monitor* self) {
     cluster::setDeadline(ctx, std::max(config_.heartbeat_interval * 2, std::chrono::milliseconds(50)));
     grpc::Status status = stub(node.grpc_addr).Ping(&ctx, distkv::v1::Empty(), &reply);
 
+    // Nothing in this loop may block for long: while it does, this node is
+    // not being watched. Slow work (map pushes with retries, re-syncs) goes
+    // to the reconciler; the one push here is a single short attempt.
     if (status.ok()) {
       last_ok = Clock::now();
+      if (declared_dead) {
+        std::fprintf(stderr, "[%lld] node %s answers again\n", nowMs(), node.id.c_str());
+        declared_dead = false;
+      }
       if (reply.replication_broken()) onReplicationBroken(node.id);
       uint64_t epoch;
       {
@@ -446,26 +499,26 @@ void Coordinator::monitorLoop(NodeInfo node, Monitor* self) {
       }
       // Heal missed best-effort pushes: a node behind the current map gets it.
       if (reply.epoch() < epoch) pushMapTo(node, map().toProto(), false);
-    } else if (Clock::now() - last_ok > config_.failure_timeout) {
+    } else if (!declared_dead && Clock::now() - last_ok > config_.failure_timeout) {
       std::fprintf(stderr, "[%lld] node %s missed heartbeats for %lld ms: declaring it dead\n",
                    nowMs(), node.id.c_str(),
                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                               Clock::now() - last_ok)
                                               .count()));
-      onNodeFailed(node.id);
-      return;
+      if (onNodeFailed(node.id)) return;
+      declared_dead = true;
     }
     std::this_thread::sleep_until(started + config_.heartbeat_interval);
   }
 }
 
-void Coordinator::onNodeFailed(const std::string& node_id) {
+bool Coordinator::onNodeFailed(const std::string& node_id) {
   std::lock_guard failover(failover_mutex_);
   std::vector<std::string> first;
+  bool keep_node = false;
   {
     std::lock_guard lock(map_mutex_);
-    if (map_.findNode(node_id) == nullptr) return;
-    bool keep_node = false;
+    if (map_.findNode(node_id) == nullptr) return true;
     std::erase(map_.spares, node_id);
     for (GroupInfo& g : map_.groups) {
       if (g.primary == node_id) {
@@ -504,6 +557,7 @@ void Coordinator::onNodeFailed(const std::string& node_id) {
   std::fprintf(stderr, "[%lld] failover map (epoch %llu) pushed\n", nowMs(),
                static_cast<unsigned long long>(map().epoch));
   wakeReconciler();
+  return !keep_node;
 }
 
 void Coordinator::onReplicationBroken(const std::string& primary_id) {
@@ -521,7 +575,11 @@ void Coordinator::onReplicationBroken(const std::string& primary_id) {
     group->backup_ready = false;
     ++map_.epoch;
   }
-  pushMap({primary_id});
+  // No map push from here: this runs on the primary's heartbeat thread, and
+  // a push with retries would stop it watching the primary. The primary has
+  // already stopped accepting writes on its own; the reconciler re-syncs the
+  // backup and then pushes the map, and the heartbeat heals any node that
+  // is behind in the meantime.
   wakeReconciler();
 }
 

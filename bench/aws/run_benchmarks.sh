@@ -131,6 +131,16 @@ run_target() {  # run_target NAME HOST PORT CLUSTER_FLAG
 
 # ---- Main ------------------------------------------------------------------------------
 
+# If any step fails (set -e), leave no Redis or DistKV process running behind.
+on_exit() {
+  local status=$?
+  if (( status != 0 )); then
+    echo "benchmark aborted (exit $status): stopping all servers" >&2
+    stop_everything || true
+  fi
+}
+trap on_exit EXIT
+
 stop_everything
 for target in "${TARGETS[@]}"; do
   case "$target" in

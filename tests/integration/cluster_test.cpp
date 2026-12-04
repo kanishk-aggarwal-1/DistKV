@@ -14,8 +14,11 @@
 #include <random>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 #include "cluster/hash_ring.h"
 #include "cluster/slot.h"
@@ -529,10 +532,20 @@ TEST(Coordinator, NodeRestartedAtAFailedAddressCanRejoinPromptly) {
   LocalCluster cluster;
   cluster.addGroup("n1", "n2");
 
-  // A fixed gRPC port, so the restarted node has the same address.
-  int probe = net::createListenSocket(0);
-  const uint16_t grpc_port = net::localPort(probe);
-  ::close(probe);
+  // A fixed gRPC port, so the restarted node has the same address. It is
+  // chosen below Linux's ephemeral range (32768+): a kernel-picked port is
+  // in that range, where an outgoing connection could take it while n3 is
+  // down. The start varies with the pid so parallel test runs differ.
+  uint16_t grpc_port = 0;
+  for (int i = 0; i < 2000 && grpc_port == 0; ++i) {
+    const auto candidate = static_cast<uint16_t>(21000 + (::getpid() + i) % 10000);
+    try {
+      net::ensurePortFree(candidate);
+      grpc_port = candidate;
+    } catch (const std::system_error&) {
+    }
+  }
+  ASSERT_NE(grpc_port, 0);
 
   distkv::v1::MembershipChange change;
   const std::string addr = cluster.startNode("n3", grpc_port).grpcAddress();
@@ -597,7 +610,7 @@ TEST(Failover, PrimaryDiesDuringMigration) {
       if (map.groups[map.slot_owner[slot]].id != ring.ownerOf(slot)) return false;
     }
     return true;
-  }, 30s));
+  }, 60s));  // the remaining ~5,700 slots take ~35 s in an ASan build locally
   cluster::ClusterMap map = cluster.coordinator().map();
   EXPECT_EQ(map.findGroup("g1")->primary, "n2");
 

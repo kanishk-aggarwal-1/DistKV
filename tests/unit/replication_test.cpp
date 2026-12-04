@@ -75,6 +75,38 @@ TEST(ReplicationLog, FailPendingFailsOnlyUnacknowledgedOps) {
   EXPECT_EQ(progress.status(next), Progress::Status::kPending);
 }
 
+TEST(ReplicationLog, BatchesAreBoundedInBytesButNeverEmpty) {
+  Progress progress;
+  ReplicationLog log(progress);
+  const std::string mb(1 << 20, 'x');
+  for (int i = 0; i < 4; ++i) log.append(put("k" + std::to_string(i), mb));
+  // About 2.5 MB allowed: two 1 MB ops fit, the third does not.
+  EXPECT_EQ(log.waitForOps(0, 10, 0ms, (5 << 20) / 2).size(), 2u);
+  // An op larger than the limit still goes out on its own.
+  EXPECT_EQ(log.waitForOps(0, 10, 0ms, 10).size(), 1u);
+}
+
+TEST(ReplicationLog, ClosedLogFailsOpsAppendedLater) {
+  Progress progress;
+  std::atomic<int> notified{0};
+  progress.addListener([&] { ++notified; });
+  ReplicationLog log(progress);
+  uint64_t pending = log.append(put("a", "1"));
+  log.close();
+  EXPECT_EQ(progress.status(pending), Progress::Status::kFailed);
+
+  // A write that raced the shutdown: failed at once, never left waiting.
+  const int before = notified.load();
+  uint64_t late = log.append(put("b", "2"));
+  EXPECT_EQ(progress.status(late), Progress::Status::kFailed);
+  EXPECT_GT(notified.load(), before);
+  EXPECT_TRUE(log.waitForOps(0, 10, 0ms).empty());
+
+  log.open();
+  uint64_t fresh = log.append(put("c", "3"));
+  EXPECT_EQ(progress.status(fresh), Progress::Status::kPending);
+}
+
 TEST(ReplicationLog, WaitForAckWakesOnAckOrFailure) {
   Progress progress;
   ReplicationLog log(progress);
@@ -196,6 +228,25 @@ TEST_F(ReplicatedStoreTest, SlotSnapshotReplacesTheBackupsSlot) {
   EXPECT_EQ(backup_.keysInSlot(slot), 2u);
   EXPECT_EQ(backup_.peek("{s}b"), "2");
   EXPECT_FALSE(backup_.contains("{s}stale"));
+}
+
+TEST_F(ReplicatedStoreTest, LargeSlotSnapshotIsSplitIntoBoundedOps) {
+  const std::string mb(1 << 20, 'v');
+  for (int i = 0; i < 10; ++i) set("{big}" + std::to_string(i), mb);  // a 10 MB slot
+  const uint16_t slot = cluster::keySlot("{big}");
+  backup_.applyReplicated(put("{big}stale", "x"));
+
+  applied_ = log_.lastSeq();
+  const uint64_t first = log_.lastSeq() + 1;
+  const uint64_t last = primary_.logSlotSnapshot(slot);
+  EXPECT_GT(last, first);  // more than one op
+  for (const auto& op : log_.waitForOps(applied_, 1 << 20, 0ms)) {
+    EXPECT_LE(op->approxBytes(), 5u << 20);
+  }
+  replicate();
+  EXPECT_EQ(backup_.keysInSlot(slot), 10u);
+  EXPECT_EQ(backup_.peek("{big}7"), mb);
+  EXPECT_FALSE(backup_.contains("{big}stale"));
 }
 
 TEST_F(ReplicatedStoreTest, MigrationIntentIsLoggedBeforeTheStateChanges) {

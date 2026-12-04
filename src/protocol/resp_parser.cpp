@@ -50,6 +50,7 @@ Parser::Result Parser::parse(std::string_view input, Command& out) {
     if (count <= 0) continue;
     args_remaining_ = count;
     args_.clear();
+    command_bytes_ = 0;
     // Cap the reservation: the header alone must not trigger a huge allocation.
     args_.reserve(static_cast<size_t>(std::min<int64_t>(count, 16)));
   }
@@ -60,6 +61,10 @@ Parser::Result Parser::parse(std::string_view input, Command& out) {
       int64_t len = 0;
       if (Step s = readHeader(input, pos, '$', len); s != Step::kOk) return stop(s);
       if (len < 0 || len > kMaxBulkLen) return stop(fail("invalid bulk length"));
+      // Checked before the bytes are buffered: each argument is bounded,
+      // but a million of them would not be.
+      if (command_bytes_ + len > kMaxCommandBytes) return stop(fail("command too large"));
+      command_bytes_ += len;
       bulk_len_ = len;
     }
     const size_t len = static_cast<size_t>(bulk_len_);

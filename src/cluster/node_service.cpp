@@ -22,6 +22,25 @@ grpc::Status noReplicas(const std::string& what) {
                       what + ": this node is not a primary with a synced backup");
 }
 
+// Rejects ops the Store could not apply safely (an out-of-range slot would
+// index past its slot table).
+bool validOp(const distkv::v1::ReplicationOp& op) {
+  switch (op.op_case()) {
+    case distkv::v1::ReplicationOp::kPut:
+    case distkv::v1::ReplicationOp::kDel:
+      return true;
+    case distkv::v1::ReplicationOp::kSnapshot:
+      return op.snapshot().slot() < kNumSlots;
+    case distkv::v1::ReplicationOp::kMigrating:
+      return op.migrating().slot() < kNumSlots;
+    case distkv::v1::ReplicationOp::kImporting:
+      return op.importing().slot() < kNumSlots;
+    case distkv::v1::ReplicationOp::OP_NOT_SET:
+      break;
+  }
+  return false;
+}
+
 // Full sync sends one snapshot per slot; wait for the backup to catch up
 // every so many slots so the log does not hold the whole dataset at once.
 constexpr uint16_t kSnapshotWindow = 256;
@@ -153,6 +172,12 @@ grpc::Status NodeService::Replicate(
         return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                             "epoch " + std::to_string(map->epoch) + ": " + batch.primary_id() +
                                 " is not this node's primary");
+      }
+      for (const auto& proto_op : batch.ops()) {
+        if (!validOp(proto_op)) {
+          return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                              "malformed replication op at seq " + std::to_string(proto_op.seq()));
+        }
       }
       std::lock_guard apply(apply_mutex_);
       if (batch.log_id() != applied_log_id_) {

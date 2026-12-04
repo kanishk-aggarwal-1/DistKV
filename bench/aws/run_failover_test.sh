@@ -46,12 +46,21 @@ bash "$REPO_DIR/deploy/scripts/start.sh" > "$OUT/start.txt"
 # (GROUP SLOTS PRIMARY BACKUP STATE).
 group_row() { admin show | awk -v g="g$1" '$1 == g'; }
 
+# Collects the coordinator's log (detection / promotion / sync timeline),
+# stops the cluster and summarises whatever rounds ran.
+finish() {
+  remote "$(public_ip coordinator)" cat "$REMOTE_DIR/logs/coordinator.log" > "$OUT/coordinator.log"
+  bash "$REPO_DIR/deploy/scripts/stop.sh" > /dev/null
+  python3 "$REPO_DIR/bench/summarize.py" "$OUT"
+  echo "results in $OUT"
+}
+
 groups=$(inv '.groups')
 for round in $(seq "$KILLS"); do
   g=$(( (round - 1) % groups + 1 ))
   victim=$(group_row "$g" | awk '{print $3}')
   victim_ip=$(private_ip "$victim")
-  seeds=$(inv '[.nodes[] | .private_ip + ":7000"] | join(",")')
+  seeds=$(inv '.nodes[].private_ip' | sed "s/\$/:$CLIENT_PORT/" | paste -sd, -)
   echo "== round $round: killing $victim (primary of g$g, $victim_ip)"
 
   # Background load for the whole round (errors during failover are expected
@@ -80,17 +89,33 @@ for round in $(seq "$KILLS"); do
   scp "${ssh_opts[@]}" -i "$SSH_KEY" -q \
     "ubuntu@$LOADGEN:$REMOTE_DIR/results/failover-$round.json" \
     "ubuntu@$LOADGEN:$REMOTE_DIR/results/failover-$round.csv" "$OUT/"
-  if (( verifier_status != 0 )); then
-    echo "round $round: verifier reported LOST acknowledged writes (exit $verifier_status)" >&2
-  fi
+  # Exit codes of distkv-verifier (see src/tools/verifier_main.cpp).
+  case $verifier_status in
+    0) ;;
+    1) echo "round $round: verifier reported LOST acknowledged writes" >&2 ;;
+    3) echo "round $round: some keys could not be read back (not verified)" >&2 ;;
+    *) echo "round $round: verifier failed (exit $verifier_status), see $OUT/failover-$round.txt" >&2 ;;
+  esac
 
   # Wait for the group to have a synced backup again (promotion + spare sync).
+  recovered=false
   for _ in $(seq 120); do
     row=$(group_row "$g")
-    [[ $(awk '{print $5}' <<< "$row") == ready && $(awk '{print $3}' <<< "$row") != "$victim" ]] && break
+    if [[ $(awk '{print $5}' <<< "$row") == ready && $(awk '{print $3}' <<< "$row") != "$victim" ]]; then
+      recovered=true
+      break
+    fi
     sleep 0.5
   done
   echo "   g$g now: $(group_row "$g")"
+  if [[ $recovered != true ]]; then
+    # Later rounds would run against a degraded cluster (a group without a
+    # synced backup refuses writes), so their results would not be comparable.
+    echo "round $round: g$g did not get a synced backup back within 60 s; stopping the test" \
+      | tee "$OUT/ABORTED.txt" >&2
+    finish
+    exit 1
+  fi
 
   # The killed node comes back as the new spare for the next round.
   start_process "$(public_ip "$victim")" "$victim" \
@@ -104,8 +129,4 @@ for round in $(seq "$KILLS"); do
   sleep 2
 done
 
-# The coordinator's log has the detection / promotion / sync timeline.
-remote "$(public_ip coordinator)" cat "$REMOTE_DIR/logs/coordinator.log" > "$OUT/coordinator.log"
-bash "$REPO_DIR/deploy/scripts/stop.sh" > /dev/null
-python3 "$REPO_DIR/bench/summarize.py" "$OUT"
-echo "results in $OUT"
+finish
